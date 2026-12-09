@@ -12,8 +12,8 @@ a human tap.
 
 | Phase | Dates | Scope | Status |
 | --- | --- | --- | --- |
-| 0 · MCP spike | 10 Dec | OAuth, tool dumps, smoke test, capabilities doc | **built: run the checkpoint** |
-| 1 · Brief and bundles | 11-12 Dec | Screens 1-2, copilot, 3 bundles | |
+| 0 · MCP spike | 10 Dec | OAuth, tool dumps, smoke test, capabilities doc | done |
+| 1 · Brief and bundles | 11-12 Dec | Screens 1-2, copilot, 3 bundles | **built: run the checkpoint** |
 | 2 · Group room | 13-14 Dec | Screen 3, private caps, votes, rebalance | |
 | 3 · Plan board and carts | 15-16 Dec | Screens 4 and 6, real carts | |
 | 4 · Split and pay to lock | 17-18 Dec | Screen 5, `lib/split.ts`, simulated UPI | |
@@ -29,6 +29,37 @@ npm install
 
 ```bash
 cp .env.example .env.local
+```
+
+## Phase 1: brief and bundles
+
+1. Give the copilot Claude credentials: run `ant auth login`, or put
+   `ANTHROPIC_API_KEY=...` in `.env.local`.
+2. Start the app and open <http://localhost:3000>:
+
+   ```bash
+   npm run dev
+   ```
+
+3. Connect Swiggy if the banner asks, fill the brief (it starts with the hero
+   scenario) and tap **Plan it**. The bundles page starts the copilot and fills the
+   "Live from Swiggy" panel as the calls happen.
+
+How it works:
+
+- `lib/copilot.ts` runs a Claude tool-use loop. Its tools are the read-only Swiggy
+  search tools (Food, Instamart, Dineout, Scenes), proxied server-side; every
+  call is logged to `mcp_calls`. Order, cart and booking tools are never exposed.
+- Claude finishes by calling `submit_bundles`. `lib/bundles.ts` validates the
+  submission with zod, rejects any ID that no tool returned this session, enforces
+  the bundle styles and the one-restaurant Food cart, and computes totals and
+  per-head cost itself. Bundles over budget are rejected. On failure the copilot
+  gets the errors and one more try.
+- Data lives in SQLite at `.data/squad.db` (gitignored). Delete the file to start fresh.
+- `COPILOT_EFFORT=low` in `.env.local` makes runs faster if they take longer than 25 seconds.
+
+```bash
+npm test
 ```
 
 ## Phase 0: connect to Swiggy MCP
@@ -72,6 +103,12 @@ fields and phone numbers are redacted automatically.
 ```
 lib/mcp.ts            MCP client: OAuth 2.1 + PKCE, one session per server, side-effect guard
 lib/mcp-catalog.ts    Documented tool names, and the ones Squad Planner needs
+lib/copilot.ts        Claude tool-use loop over the Swiggy search tools
+lib/bundles.ts        Bundle schema, ID checks, totals and per-head maths (unit-tested)
+lib/db.ts             SQLite: plans, members, bundles, bundle_items, votes, ledger, mcp_calls
+app/page.tsx          Screen 1 · Brief
+app/plan/[id]/        Screen 2 · Bundles + "Live from Swiggy" panel
+app/api/plans/*       start the copilot, poll its status
 scripts/login.ts      CLI login (phone + OTP in browser)
 scripts/dump-tools.ts tools/list → docs/mcp-tools/
 scripts/smoke.ts      read-only live calls → docs/mcp-samples/
