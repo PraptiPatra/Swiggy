@@ -10,7 +10,7 @@
     "mcp:login": "tsx --env-file-if-exists=.env.local scripts/login.ts",
     "mcp:dump-tools": "tsx --env-file-if-exists=.env.local scripts/dump-tools.ts",
     "mcp:smoke": "tsx --env-file-if-exists=.env.local scripts/smoke.ts",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "next typegen && tsc --noEmit"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",
