@@ -1,20 +1,20 @@
-import { NextResponse, type NextRequest } from "next/server";
-import { finishLogin } from "@/lib/mcp";
+import type { NextRequest } from "next/server";
+import { completeLogin } from "@/lib/mcp-auth";
 
-
-/** GET /api/mcp/callback?code=…&state=… → exchanges the code, stores tokens server-side. */
+// Swiggy redirects here after the OTP. Exchanges the code for tokens, which
+// stay server-side in .data/, then returns to the home page.
 export async function GET(request: NextRequest) {
-  const code = request.nextUrl.searchParams.get("code");
-  const state = request.nextUrl.searchParams.get("state");
-  if (!code) {
-    const error = request.nextUrl.searchParams.get("error") ?? "missing_code";
-    return NextResponse.redirect(new URL(`/?login=error&reason=${encodeURIComponent(error)}`, request.url));
-  }
+  const params = request.nextUrl.searchParams;
+  const home = new URL("/", request.nextUrl.origin);
   try {
-    await finishLogin(code, state);
-    return NextResponse.redirect(new URL("/?login=ok", request.url));
+    const error = params.get("error");
+    if (error) throw new Error(`Swiggy returned ${error}`);
+    const code = params.get("code");
+    if (!code) throw new Error("No authorization code in the redirect");
+    await completeLogin(code, params.get("state"));
+    home.searchParams.set("connected", "1");
   } catch (e) {
-    const reason = e instanceof Error ? e.message : "login_failed";
-    return NextResponse.redirect(new URL(`/?login=error&reason=${encodeURIComponent(reason)}`, request.url));
+    home.searchParams.set("error", e instanceof Error ? e.message : String(e));
   }
+  return Response.redirect(home, 302);
 }

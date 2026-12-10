@@ -1,9 +1,11 @@
-import { NextResponse, type NextRequest } from "next/server";
-import { startLogin } from "@/lib/mcp";
+import { beginLogin } from "@/lib/mcp-auth";
 
-
-/** GET /api/mcp/login → redirects to Swiggy's phone + OTP login. */
-export async function GET(request: NextRequest) {
-  const url = await startLogin();
-  return NextResponse.redirect(url ?? new URL("/?login=already", request.url));
+// Sends the organiser to Swiggy's phone + OTP page.
+export async function GET() {
+  try {
+    return Response.redirect(await beginLogin(), 302);
+  } catch (e) {
+    const message = e instanceof Error ? e.message : String(e);
+    return Response.json({ error: message }, { status: 502 });
+  }
 }

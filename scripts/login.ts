@@ -1,14 +1,13 @@
-/**
- * npm run mcp:login
- * Logs in to Swiggy MCP (phone + OTP in your browser) and stores the token in
- * .data/swiggy-oauth.json. Listens on the redirect URL's port (default 3000),
- * so stop `npm run dev` first, or use http://localhost:3000/api/mcp/login instead.
- */
-import { createServer } from "node:http";
+// Log in to Swiggy MCP from the command line: phone number + OTP in your
+// browser. Listens on the redirect URL (localhost:3000 by default), so stop
+// `npm run dev` first, or use Connect Swiggy in the app instead.
+
 import { spawn } from "node:child_process";
-import {
-  REDIRECT_URL, SERVER_NAMES, closeAll, finishLogin, listAllTools, startLogin,
-} from "../lib/mcp";
+import { createServer } from "node:http";
+import { REDIRECT_URL, beginLogin, completeLogin, getAuthStatus } from "../lib/mcp-auth";
+
+const redirect = new URL(REDIRECT_URL);
+const TIMEOUT_MS = 5 * 60 * 1000;
 
 function openBrowser(url: string) {
   const cmd = process.platform === "darwin" ? "open" : process.platform === "win32" ? "cmd" : "xdg-open";
@@ -16,68 +15,59 @@ function openBrowser(url: string) {
   try {
     spawn(cmd, args, { stdio: "ignore", detached: true }).on("error", () => {}).unref();
   } catch {
-    /* printing the URL is enough */
+    // No browser here: the URL is printed below.
   }
 }
 
-async function verify() {
-  for (const s of SERVER_NAMES) {
-    try {
-      const tools = await listAllTools(s);
-      console.log(`  ✓ ${s.padEnd(8)} ${tools.length} tools`);
-    } catch (e) {
-      console.log(`  ✗ ${s.padEnd(8)} ${(e as Error).message}`);
-    }
-  }
-  await closeAll();
+function page(title: string, body: string) {
+  return `<!doctype html><meta charset="utf-8"><title>${title}</title><body style="font-family:system-ui;padding:3rem;max-width:32rem"><h1>${title}</h1><p>${body}</p></body>`;
 }
 
 async function main() {
-  const loginUrl = await startLogin();
-  if (!loginUrl) {
-    console.log("Already logged in. Checking each server:");
-    await verify();
-    return;
-  }
-
-  const redirect = new URL(REDIRECT_URL);
-  await new Promise<void>((resolve, reject) => {
-    const server = createServer(async (req, res) => {
-      const url = new URL(req.url ?? "/", redirect.origin);
-      if (url.pathname !== redirect.pathname) {
-        res.writeHead(404).end();
-        return;
-      }
-      const code = url.searchParams.get("code");
-      const err = url.searchParams.get("error");
-      try {
-        if (!code) throw new Error(err ?? "No code in redirect");
-        await finishLogin(code, url.searchParams.get("state"));
-        res.writeHead(200, { "content-type": "text/html" })
-          .end("<h1>Logged in to Swiggy.</h1><p>You can close this tab and go back to the terminal.</p>");
-        server.close();
-        resolve();
-      } catch (e) {
-        res.writeHead(400, { "content-type": "text/plain" }).end(`Login failed: ${(e as Error).message}`);
-        server.close();
-        reject(e);
-      }
-    });
-    server.on("error", (e: NodeJS.ErrnoException) => {
-      if (e.code === "EADDRINUSE") {
-        reject(new Error(`Port ${redirect.port} is busy (is \`npm run dev\` running?). Open http://localhost:${redirect.port}/api/mcp/login in your browser instead.`));
-      } else reject(e);
-    });
-    server.listen(Number(redirect.port || 80), "127.0.0.1", () => {
-      console.log("Open this URL and log in with your Swiggy phone number + OTP:\n");
-      console.log(`  ${loginUrl.toString()}\n`);
-      console.log(`Waiting for the redirect to ${REDIRECT_URL} ...`);
-      openBrowser(loginUrl.toString());
-    });
+  const server = createServer(async (req, res) => {
+    const url = new URL(req.url ?? "/", redirect.origin);
+    if (url.pathname !== redirect.pathname) {
+      res.writeHead(404).end();
+      return;
+    }
+    const error = url.searchParams.get("error");
+    const code = url.searchParams.get("code");
+    try {
+      if (error) throw new Error(`Swiggy returned ${error}: ${url.searchParams.get("error_description") ?? ""}`);
+      if (!code) throw new Error("No authorization code in the redirect.");
+      await completeLogin(code, url.searchParams.get("state"));
+      res.writeHead(200, { "content-type": "text/html" }).end(page("Connected to Swiggy", "You can close this tab."));
+      const status = await getAuthStatus();
+      const expires = status.expiresAt ? new Date(status.expiresAt).toLocaleString() : "unknown";
+      console.log(`\nLogged in. Token saved to .data/swiggy-oauth.json (expires ${expires}).`);
+      server.close();
+      process.exit(0);
+    } catch (e) {
+      const message = e instanceof Error ? e.message : String(e);
+      res.writeHead(400, { "content-type": "text/html" }).end(page("Login failed", message));
+      console.error(`\nLogin failed: ${message}`);
+      server.close();
+      process.exit(1);
+    }
   });
 
-  console.log("\nLogged in. Checking each server:");
-  await verify();
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", (e: NodeJS.ErrnoException) =>
+      reject(e.code === "EADDRINUSE" ? new Error(`Port ${redirect.port} is busy. Stop \`npm run dev\` and try again.`) : e),
+    );
+    server.listen(Number(redirect.port || 80), redirect.hostname, resolve);
+  });
+
+  const authorizationUrl = await beginLogin();
+  console.log("Opening Swiggy's login page. If it doesn't open, paste this into your browser:\n");
+  console.log(authorizationUrl + "\n");
+  console.log(`Waiting for the redirect to ${REDIRECT_URL} ...`);
+  openBrowser(authorizationUrl);
+
+  setTimeout(() => {
+    console.error("\nTimed out after 5 minutes. Run `npm run mcp:login` again.");
+    process.exit(1);
+  }, TIMEOUT_MS).unref();
 }
 
 main().catch((e) => {

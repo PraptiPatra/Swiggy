@@ -1,121 +1,141 @@
 # Swiggy MCP capabilities: Phase 0 findings
 
-**Status:** written 9 Dec 2026 from Swiggy's published reference
-(`mcp.swiggy.com/builders/docs`) and live checks of the auth endpoints. Every
-tool server requires login, so the live parts are filled in by running
-`npm run mcp:dump-tools` and `npm run mcp:smoke` after `npm run mcp:login`:
+Written 10 Dec 2026 from two sources:
 
-- `docs/mcp-tools/<server>.json` holds the live `tools/list` schemas.
-- `docs/mcp-tools/live-vs-docs.md` diffs the live list against this document.
-- `docs/mcp-samples/` holds raw `structuredContent` from the smoke run.
+- **Swiggy's published reference** at `mcp.swiggy.com/builders/docs` (server
+  pages, per-tool pages, Authenticate, Read tool results, Data & compliance).
+- **Live checks run without a login**: OAuth discovery, dynamic client
+  registration and the authorize redirect.
 
-Where the live results disagree with this file, the live results win. Update this
-file at the checkpoint.
+Every tool call needs the organiser's Swiggy login (phone + OTP), so the live
+tool list and the sample responses are produced on your machine:
+
+| Command | Writes |
+| --- | --- |
+| `npm run mcp:dump-tools` | `docs/mcp-tools/<server>.json` (full live schemas) and `docs/mcp-tools/live-vs-docs.md` (live vs this doc, plus every timing and party-size parameter) |
+| `npm run mcp:smoke` | `docs/mcp-samples/<server>__<tool>.json` (raw `structuredContent`, PII redacted) and `docs/mcp-samples/README.md` (one line per call) |
+
+Swiggy says `tools/list` can differ per user (fewer tools, or beta ones). If the
+live output disagrees with this file, the live output wins. Update this file at
+the checkpoint.
 
 ## Verified live (no login needed)
 
 | Check | Result |
 | --- | --- |
-| `POST /food`, `/im`, `/dineout`, `/scenes` without a token | `401` + `WWW-Authenticate: Bearer resource_metadata=…`. All four servers exist. |
-| Protected resource metadata | One resource, `https://mcp.swiggy.com`, one auth server, `https://mcp.swiggy.com/auth` |
-| Auth server metadata | `authorization_code` + `refresh_token`, PKCE `S256` only, `token_endpoint_auth_method: none` allowed |
-| Dynamic client registration (`POST /auth/register`) with `http://localhost:3000/api/mcp/callback` | Accepted; returns a `client_id` |
-| `/auth/authorize` with our PKCE request | Redirects to Swiggy's "Log in or sign up" phone + OTP page |
+| `POST /food` without a token | `401` with `WWW-Authenticate: Bearer resource_metadata=…` |
+| Protected resource metadata | One resource, `https://mcp.swiggy.com`, one auth server, `https://mcp.swiggy.com/auth`. **One login covers all four servers.** |
+| Auth server metadata | `authorization_code` + `refresh_token`, PKCE `S256` only, public clients (`token_endpoint_auth_method: none`) allowed |
+| Dynamic client registration from `lib/mcp-auth.ts` | Accepted with redirect `http://localhost:3000/api/mcp/callback`. Swiggy returns the shared public client id `swiggy-mcp`. |
+| `/auth/authorize` with our PKCE request | `302` to Swiggy's phone + OTP page |
+| Callback with a wrong `state` | Rejected by our code before any token exchange |
 
-**One login covers all four servers.** The token is user-level for the resource
-`https://mcp.swiggy.com`, so `lib/mcp.ts` keeps a single token store and opens
-four MCP sessions with it. Access tokens last 5 days, refresh is supported, and
-refresh tokens rotate. The SDK refreshes automatically on a 401.
+Documented token lifetimes: access token 5 days, refresh gives 30 days, the
+refresh token rotates on every refresh. The MCP SDK refreshes on a `401`;
+`lib/mcp-auth.ts` stores the rotated token.
 
-## Tools per server (published reference: 62 tools)
+## Tools per server (published reference: 20 + 16 + 11 + 15 = 62)
 
-Legend: **N** = Squad Planner needs it · **S** = side effect, blocked in
-`lib/mcp.ts` unless the confirm screen passes `allowSideEffects`.
+**N** = Squad Planner needs it. **S** = side effect: `lib/mcp.ts` refuses it
+unless the confirm step passes `allowSideEffects`. Any tool that is not on the
+read-only list in `lib/mcp-catalog.ts`, including new live tools, counts as S.
 
-### Food: `mcp.swiggy.com/food` (20)
+### Food · `mcp.swiggy.com/food` (20)
 
-| Tool | Use | Notes |
+| Tool | | Notes |
 | --- | --- | --- |
-| `get_addresses` | N | Saved addresses: `id`, `addressLine`, `phoneNumber`, tag. **No lat/lng.** Pages of 10. |
-| `search_restaurants` | N | `query` + `addressId` (or lat/lng). Returns restaurants and dishes, `veg` flag, `costForTwo`, ETA. |
-| `search_menu` | N | Dish search (e.g. "eggless cake"). Dishes carry `restaurantId`, `price`, `isVeg`. |
-| `get_restaurant_menu` | N | Paginated menu for one restaurant. |
-| `get_food_cart` | N | Read before and after every change (brief rule). |
-| `update_food_cart` | N, S | `restaurantId` + `cartItems`. **The cart holds one restaurant;** adding from another flushes it. |
-| `flush_food_cart` | N, S | Needs explicit confirm. |
-| `place_food_order` | N, S | `addressId` required. **Immediate delivery only.** UPI returns `PENDING_PAYMENT`. |
-| `get_food_orders`, `get_food_order_details`, `get_food_delivery_status`, `track_food_order` | N (status) | Day-of tracking (Nice). Check these before retrying any order. |
-| `check_payment_status`, `confirm_order`, `get_payment_options` | S | Real UPI payment stage. Out of scope (demo stops at confirm). |
-| `fetch_food_coupons`, `apply_food_coupon` | - | Not needed. |
-| `create_address`, `delete_address` | S | See the address question below. |
-| `report_error` | - | Builds an error report for Swiggy. |
+| `get_addresses` | N | Saved addresses: `id`, `addressLine`, `phoneNumber`, `addressCategory`. Pages of 10. `resolution.defaultAddressId` picks one. **No coordinates.** |
+| `search_restaurants` | N | `query` + `addressId` (or lat/lng). Returns `restaurants[]` (`costForTwo`, `veg`, `deliveryTimeMinutes`, `availabilityStatus`) and `dishes[]` (`price`, `isVeg`, `restaurantId`). |
+| `search_menu` | N | Dish search, e.g. "eggless cake". |
+| `get_restaurant_menu` | N | Paginated menu of one restaurant, for item swaps. |
+| `get_food_cart` | N | Read before and after every change. |
+| `update_food_cart` | N, S | `restaurantId` + items. **One restaurant per cart:** a different `restaurantId` silently replaces the whole cart. |
+| `flush_food_cart` | N, S | Needs an explicit confirm. |
+| `place_food_order` | N, S | Parameters: `addressId` (required, saved address), `paymentMethod`, `intentApp`, `generateUPIQR`, `noteToRestaurant`. **No time or schedule parameter.** Cash/COD and Swiggy Money place the order immediately; UPI returns `PENDING_PAYMENT`. |
+| `get_food_orders`, `get_food_order_details`, `get_food_delivery_status`, `track_food_order` | N | Status. Check these before any retry. Day-of tracking (Nice). |
+| `fetch_food_coupons` | | Read-only, not needed. |
+| `apply_food_coupon` | S | Not needed. |
+| `check_payment_status`, `confirm_order`, `get_payment_options` | S | Real payment stage. Out of scope. |
+| `create_address`, `delete_address` | S | Changes the organiser's account. See the address question below. |
+| `report_error` | S | Builds an error report for Swiggy. |
 
-### Instamart: `mcp.swiggy.com/im` (16)
+### Instamart · `mcp.swiggy.com/im` (16)
 
-| Tool | Use | Notes |
+| Tool | | Notes |
 | --- | --- | --- |
-| `get_addresses` | N | Same account addresses as Food (the smoke run checks the IDs match). |
-| `search_products` | N | `query` + `addressId`. Products have `variations[]` with `spinId`, `price.offerPrice`, `inStock`. |
-| `your_go_to_items` | - | Not needed. |
-| `get_cart` | N | Includes the bill breakdown and `unserviceableItems`. |
-| `update_cart` | N, S | **Replaces the whole cart** with the list you send. |
-| `clear_cart` | N, S | Needs explicit confirm. |
-| `checkout` | N, S | `addressId` required, **no scheduling parameter.** Never set `confirmDuplicate` on our own. |
-| `get_orders`, `get_delivery_status`, `track_order` | N (status) | |
+| `get_addresses` | N | Same shape as Food. The smoke run checks that the IDs match Food's. |
+| `search_products` | N | `query` + `addressId`. Products carry `variations[]` with `spinId`, `skuId`, `price.offerPrice`, `isInStockAndAvailable`, `sla`. |
+| `your_go_to_items` | | Read-only, not needed. |
+| `get_cart` | N | Cart plus bill breakdown (fees appear only here). |
+| `update_cart` | N, S | **Replaces the whole cart** with the list you send. The address parameter is `selectedAddressId`, not `addressId`. |
+| `clear_cart` | N, S | Needs an explicit confirm. |
+| `checkout` | N, S | Parameters: `addressId` (required), `paymentMethod`, `intentApp`, `generateUPIQR`, `confirmDuplicate`. **No time or schedule parameter.** Never set `confirmDuplicate` on our own. |
+| `get_orders`, `get_delivery_status`, `track_order` | N | Status. |
 | `check_payment_status`, `confirm_order`, `get_payment_options` | S | Out of scope. |
-| `create_address`, `delete_address`, `report_error` | S / - | |
+| `create_address`, `delete_address`, `report_error` | S | |
 
-### Dineout: `mcp.swiggy.com/dineout` (11)
+### Dineout · `mcp.swiggy.com/dineout` (11)
 
-| Tool | Use | Notes |
+| Tool | | Notes |
 | --- | --- | --- |
-| `search_restaurants_dineout` | N | `query` (one term: cuisine, area, vibe) + **required `latitude`/`longitude`.** No party-size filter. Returns `costForTwo`, offers, deals. |
+| `search_restaurants_dineout` | N | `query` (one term: cuisine, kind of place or vibe) + **required `latitude`/`longitude`**. **No party-size filter.** Returns `costForTwo`, `offers`, `availableDeals`, and echoes the coordinates. |
 | `get_restaurant_details` | N | |
-| `get_available_slots` | N | `restaurantId`, `date`, lat/lng. Returns up to 7 days of slots with `slotId`, `reservationTime`, `availableInventory`, `deals[]` (free or paid). |
-| `book_table` | N, S | `guestCount` **1-20**, so 8 fits. Free reservations need no payment. Paid prebook deals need `create_cart` + UPI. |
-| `create_cart` | S | Paid prebook deals only. Plan for free slots instead. |
+| `get_available_slots` | N | `restaurantId`, `date` (YYYY-MM-DD), lat/lng. Up to 7 days of slots: `slotId`, `displayTime`, `reservationTime`, `availableInventory`, `isFree`, `deals[]` (`itemId`, `isFree`, `bookingPrice`). |
+| `book_table` | N, S | `restaurantId`, `slotId`, `itemId`, `reservationTime`, **`guestCount` 1-20**, lat/lng. Free deals book in one step; paid prebook deals need `create_cart` + UPI. |
+| `create_cart` | S | Paid prebook deals only. We plan with free slots. |
 | `get_booking_status` | N | Check before any retry. |
-| `render_restaurants_dineout` | - | Widget UI. Not needed (we render our own cards). |
-| `check_payment_status`, `confirm_order`, `get_payment_options`, `report_error` | S / - | |
+| `render_restaurants_dineout` | S | Returns a UI widget. We render our own cards. |
+| `check_payment_status`, `confirm_order`, `get_payment_options`, `report_error` | S | |
 
-### Scenes: `mcp.swiggy.com/scenes` (15)
+### Scenes · `mcp.swiggy.com/scenes` (15)
 
-| Tool | Use | Notes |
+| Tool | | Notes |
 | --- | --- | --- |
 | `get_saved_locations` | N | Same saved addresses, ranked. |
-| `discover_events` | N | `addressId` or lat/lng. Returns `eventName`, `venueName`, `area`, `date`, `price` (a string). With `addressId`, the resolved coordinates appear **only in the `content` text** ("Location context: latitude=…, longitude=…"). |
-| `get_events_collection`, `search_events` | - | Genre chips / artist search. |
-| `get_event_details`, `get_event_venue_info`, `list_event_shows` | N | Booking path: event → venue → shows. |
-| `create_event_cart`, `place_event_order`, `get_event_cart` | S | Paid tickets, real UPI. |
-| `get_event_booking_status` | N (status) | |
-| `check_payment_status`, `confirm_order`, `get_payment_options`, `report_error` | S / - | |
+| `discover_events` | N | `addressId` or lat/lng. Returns `events[]` (`eventId`, `eventName`, `venueName`, `area`, `date`, `price` as a string) and genre `collectionChips`. Echoes the resolved coordinates **next to `data` in the envelope**, not in `structuredContent`. |
+| `get_events_collection`, `search_events` | | Genre chips, artist search. |
+| `get_event_details`, `get_event_venue_info`, `list_event_shows` | N | Event → venue → show times. |
+| `get_event_cart`, `get_event_booking_status` | | Read-only. |
+| `create_event_cart`, `place_event_order` | S | Paid tickets, real UPI. |
+| `check_payment_status`, `confirm_order`, `get_payment_options`, `report_error` | S | |
 
-## What the brief assumes that is NOT supported
+## What the brief assumes that the servers don't support
 
-| Brief assumption | Reality (published docs) | Proposed handling |
+| Brief assumption | What the docs say | Proposed handling |
 | --- | --- | --- |
-| Cake reaches the restaurant at 9:15pm ("scheduled delivery") | **No scheduling.** Food's docs say `place_food_order` is immediate delivery only in v1; Instamart `checkout` has no time parameter either. | The fallback the brief already has: a server-side timer places the order at `scheduled_at` minus 45 min (Phase 3), shown as "simulated" in the demo. Decor: same timer, about 7:00pm minus the Instamart ETA. |
-| Deliver the cake to the restaurant | Orders need a **saved** `addressId`. `create_address` can add the restaurant as a new saved address (category `OTHER`, receiver name and phone), but it changes the organiser's account, so it needs a confirm. Whether the restaurant accepts outside cakes is a real-world question. | **Your decision.** Default: deliver to the host's saved address (brief's fallback). Option: create the restaurant address on confirm. |
-| Dineout search "for 8 people" | No party size on search or slots. `guestCount` (1-20) is only on `book_table`. `availableInventory` per slot is not documented as seats. | Plan with any free slot; the smoke run shows slot inventory so we can judge. Real check only at booking time. |
-| Area-based planning ("Koramangala") | Dineout needs lat/lng, which `get_addresses` doesn't return. | Get coordinates from a tool response: Scenes `discover_events` (Location context), or the lat/lng that Dineout search echoes back. Never geocode by hand or guess. |
-| Scenes availability | The tools exist; city coverage is not documented. | **Your decision** after the smoke run: if `discover_events` returns thin or no results near campus, use a mocked "concept" card. |
-| Bundle prices from search | Search prices are display-only; the docs say to use cart totals for checkout. | Matches the brief: price bundles from search, then show the server's cart total next to ours on confirm (Phase 3). Taxes, delivery and platform fees appear only in the cart. |
-| Several Food items from different places | **The Food cart holds one restaurant at a time.** | Each bundle has at most one Food restaurant (the bakery). Snacks go on Instamart. |
-| Logging full calls to `mcp_calls`, fixtures | Swiggy's data and compliance page: treat addresses and phone numbers as PII, don't persist them longer than needed, don't log full bodies in plaintext. | Phase 1 logs tool name, args with PII stripped, ok and latency. Phase 5 fixtures record search and menu responses only. Address samples here are already redacted. |
+| Cake reaches the restaurant at 9:15pm, decor at 7pm (**scheduled delivery**) | Neither `place_food_order` nor `checkout` has a time parameter. Orders go out immediately. | Brief's fallback: a server-side timer places each order at `scheduled_at` minus the delivery ETA (Phase 3), labelled "simulated" in the demo. `dump-tools` re-checks the live schemas for any time parameter. |
+| **Deliver to a non-saved address** (the restaurant) | Both order tools need a saved `addressId`. `create_address` could save the restaurant's address, but it changes the organiser's account and needs a receiver name and phone. Whether the restaurant accepts an outside cake is a real-world question. | **Your decision.** Default: deliver to the host's saved address (the brief's fallback). |
+| Dineout search **"for 8 people"** | No party size on search or slots. `guestCount` (1-20) exists only on `book_table`. `availableInventory` per slot isn't documented as seats. | Plan with a free evening slot. The smoke run prints slot inventory so we can judge. Seats are only confirmed at booking. |
+| Planning by **area** ("Koramangala") | Dineout needs coordinates; `get_addresses` has none. | Take coordinates from a tool response: Scenes `discover_events` and Dineout search both echo them. Swiggy's own Dineout tool description also lists area coordinates (e.g. Koramangala 12.9352, 77.6245). Never geocode address text. |
+| **Scenes availability** | The tools exist; city coverage isn't documented. | **Your decision** after the smoke run: if `discover_events` is thin near campus, Scenes becomes a mocked "concept" card. |
+| Several Food items from different places | **One restaurant per Food cart.** | At most one Food restaurant per bundle (the bakery). Snacks and drinks go on Instamart. |
+| Bundle prices from search | Search prices are display prices. Taxes, delivery and platform fees appear only in the cart. | As the brief says: price bundles from search, then show the server's cart total next to ours on confirm (Phase 3). |
+| Logging full MCP calls to `mcp_calls` and fixtures | Swiggy's Data & compliance page: treat all tool data as PII (DPDP 2023), don't persist it longer than needed, log only what debugging needs. | `mcp_calls` stores tool name, redacted args, ok and latency. Samples and fixtures go through `lib/redact.ts`. Swiggy also asks for a Data Processing Agreement before production if LLM inference runs outside India; fine for a localhost prototype, worth one line in the deck. |
 
-## Other rules the code follows
+## Rules the code already follows
 
-- Read `structuredContent`. Dineout and Scenes can omit it; then the `{ success, data }` envelope is in the first text block. `lib/mcp.ts` reads that only as a fallback, and marks it `fromEnvelope`.
-- On a rate limit the gateway returns `429` + `Retry-After` (JSON-RPC `-32000`). Phase 1's parallel bundle searches should honour it.
-- No auto-retry of order or booking tools. Check status first with `get_food_orders`, `get_booking_status`, and so on.
-- `lib/mcp.ts` refuses every side-effect tool unless called with `{ allowSideEffects: true }`. Phase 0 never passes it.
+- **Read `structuredContent`.** Food and Instamart always send it. Dineout and
+  Scenes can omit it; then the first text block is a `{ success, data, … }`
+  envelope, which Swiggy documents as the fallback. Prose in `content` is never
+  parsed. (`readToolData` in `lib/mcp.ts`, unit-tested.)
+- **No invented IDs.** The smoke test takes every `addressId`, `restaurantId`
+  and coordinate from an earlier response or from `.env.local`.
+- **Confirm before side effects.** `callTool` refuses every tool not on the
+  read-only list unless the caller passes `allowSideEffects`. Nothing in Phase 0
+  passes it. (Unit-tested for `place_food_order`, `checkout`, `book_table`,
+  `update_food_cart` and an unknown tool.)
+- **No auto-retry of side-effect tools.** Read-only calls get one retry on a
+  fresh session if the transport drops.
+- **Tokens stay server-side** in `.data/swiggy-oauth.json` (gitignored, mode
+  600). No route returns them.
 
-## Checkpoint answers (fill in after the live run)
+## Checkpoint answers (fill in after your live run)
 
 - [ ] Logged in with my phone + OTP: yes / no
-- [ ] `live-vs-docs.md`: live tool counts match 20 / 16 / 11 / 15? Differences:
+- [ ] `docs/mcp-tools/live-vs-docs.md`: live counts match 20 / 16 / 11 / 15? Differences:
+- [ ] Any time, schedule or party-size parameter in the live order tools? (listed at the end of each server in `live-vs-docs.md`)
 - [ ] Samples show my campus area and restaurants I recognise: yes / no
 - [ ] Scenes works near campus: yes → real card / no → mocked "concept" card
-- [ ] Cake destination: host's saved address / create the restaurant address on confirm
-- [ ] Scheduling: app timer (confirmed: no scheduled orders)
-- [ ] Stack: keep Next.js + TS + Tailwind + Claude + MCP SDK; DB = Supabase / SQLite + polling
+- [ ] Cake destination: host's saved address / create the restaurant's address on confirm
+- [ ] Scheduling: app timer (expected: no scheduled orders)
+- [ ] Stack: keep Next.js + TypeScript + Tailwind + Claude + MCP SDK, or change? Database: Supabase / SQLite + polling

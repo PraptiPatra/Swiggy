@@ -1,211 +1,202 @@
-/**
- * npm run mcp:smoke
- * Read-only smoke test against the live Swiggy MCP servers:
- *   food.get_addresses → food.search_restaurants → im.get_addresses → im.search_products("balloons")
- *   → scenes.get_saved_locations → scenes.discover_events → dineout.search_restaurants_dineout
- *   → dineout.get_available_slots (next Saturday, to check an 8pm slot for 8)
- * Saves raw structuredContent to docs/mcp-samples/. Calls no order, checkout,
- * booking or cart tool (lib/mcp.ts refuses them anyway).
- *
- * Optional env: SMOKE_ADDRESS_ID, SMOKE_LAT + SMOKE_LNG, SMOKE_FOOD_QUERY (default "cake"),
- * SMOKE_DINEOUT_QUERY (default "casual dining").
- */
+// Phase 0, step 4: read-only live calls against all four servers.
+//   get_addresses -> restaurant search -> Instamart "balloons" ->
+//   Scenes listing -> Dineout search for 8 -> Dineout slots next Saturday.
+// Saves each call's raw structuredContent (PII redacted) to docs/mcp-samples/
+// and a summary to docs/mcp-samples/README.md.
+//
+// Every ID and coordinate comes from an earlier response (or from your
+// .env.local). No order, checkout, booking or cart tool is called: lib/mcp.ts
+// refuses them without allowSideEffects, and this script never passes it.
+
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { callTool, closeAll, type ServerName, type ToolCallResult } from "../lib/mcp";
+import { callTool, closeAll, NotLoggedInError, type ServerName, type ToolCallOutcome } from "../lib/mcp";
+import { redact, redactText } from "../lib/redact";
 
-const OUT = path.join(process.cwd(), "docs", "mcp-samples");
-const summary: Array<Record<string, unknown>> = [];
+const OUT_DIR = path.join(process.cwd(), "docs", "mcp-samples");
+const env = process.env;
+const FOOD_QUERY = env.SMOKE_FOOD_QUERY ?? "cake";
+const IM_QUERY = env.SMOKE_INSTAMART_QUERY ?? "balloons";
+const DINEOUT_QUERY = env.SMOKE_DINEOUT_QUERY ?? "dinner";
+const PARTY_SIZE = 8;
 
-/** Address samples are committed to git, so strip personal fields. */
-function redact(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(redact);
-  if (value && typeof value === "object") {
-    return Object.fromEntries(
-      Object.entries(value).map(([k, v]) =>
-        /phone|mobile|email|addressLine|fullAddress|receiver|userName|flat|house|landmark/i.test(k)
-          ? [k, "[redacted]"]
-          : [k, redact(v)],
-      ),
-    );
-  }
-  return value;
-}
+// Live response shapes are only partly documented, so this script reads them loosely.
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+type Loose = Record<string, any>;
 
-/** Swiggy payloads are { success, data } envelopes or bare data; return the data part. */
-function dataOf(r: ToolCallResult): Record<string, unknown> {
-  const d = r.data as Record<string, unknown> | undefined;
-  if (d && typeof d === "object" && "data" in d && d.data && typeof d.data === "object") {
-    return d.data as Record<string, unknown>;
-  }
-  return d ?? {};
+type Row = { step: string; outcome?: ToolCallOutcome; note: string };
+const rows: Row[] = [];
+
+/** Swiggy may wrap the payload in { data }; flatten it either way. */
+function payload(outcome?: ToolCallOutcome): Loose {
+  const d = (outcome?.data ?? {}) as Loose;
+  return d.data && typeof d.data === "object" && !Array.isArray(d.data) ? { ...d, ...d.data } : d;
 }
 
 async function step(
+  label: string,
   server: ServerName,
   tool: string,
   args: Record<string, unknown>,
-  opts: { personal?: boolean; note?: (r: ToolCallResult) => Record<string, unknown> } = {},
-): Promise<ToolCallResult | undefined> {
-  process.stdout.write(`→ ${server}.${tool} ${JSON.stringify(args)} ... `);
-  let r: ToolCallResult;
+  describe: (p: Loose) => string,
+): Promise<ToolCallOutcome | undefined> {
+  process.stdout.write(`${label} ... `);
+  let outcome: ToolCallOutcome | undefined;
+  let note: string;
   try {
-    r = await callTool(server, tool, args);
+    outcome = await callTool(server, tool, args);
+    note = outcome.ok ? describe(payload(outcome)) : `error: ${outcome.error}`;
   } catch (e) {
-    console.log(`✗ ${(e as Error).message}`);
-    summary.push({ server, tool, args, ok: false, error: (e as Error).message });
-    return undefined;
+    if (e instanceof NotLoggedInError) throw e;
+    note = `threw: ${e instanceof Error ? e.message : String(e)}`;
   }
-  const sample = {
-    server, tool,
-    args: opts.personal ? redact(args) : args,
-    ok: r.ok, latencyMs: r.latencyMs, fromEnvelope: r.fromEnvelope,
-    structuredContent: opts.personal ? redact(r.data) : r.data,
-    contentText: opts.personal ? "[redacted]" : r.text,
-    error: r.error,
-  };
-  await writeFile(path.join(OUT, `${server}__${tool}.json`), JSON.stringify(sample, null, 2) + "\n");
-  const facts = r.ok && opts.note ? opts.note(r) : {};
-  console.log(`${r.ok ? "✓" : "✗"} ${r.latencyMs}ms${r.fromEnvelope ? " (envelope, no structuredContent)" : ""}`);
-  if (!r.ok) console.log(`   error: ${r.error?.slice(0, 300)}`);
-  for (const [k, v] of Object.entries(facts)) console.log(`   ${k}: ${typeof v === "string" ? v : JSON.stringify(v)}`);
-  summary.push({ server, tool, ok: r.ok, latencyMs: r.latencyMs, fromEnvelope: r.fromEnvelope, ...facts, error: r.error?.slice(0, 500) });
-  return r;
+  console.log(`${note}${outcome ? ` (${outcome.latencyMs} ms, ${outcome.source})` : ""}`);
+  rows.push({ step: label, outcome, note });
+
+  if (outcome) {
+    await mkdir(OUT_DIR, { recursive: true });
+    const file = path.join(OUT_DIR, `${server}__${tool}.json`);
+    await writeFile(
+      file,
+      JSON.stringify(
+        {
+          server,
+          tool,
+          args: redact(args),
+          calledAt: new Date().toISOString(),
+          ok: outcome.ok,
+          latencyMs: outcome.latencyMs,
+          source: outcome.source,
+          // Raw structuredContent when present; the parsed envelope otherwise.
+          structuredContent: outcome.source === "structuredContent" ? redact(outcome.data) : null,
+          envelopeData: outcome.source === "envelope" ? redact(outcome.data) : null,
+          // Only kept when there's no structured payload, to show what came back.
+          contentText: outcome.source === "structuredContent" ? undefined : redactText(outcome.text ?? "").slice(0, 4000),
+          error: outcome.error,
+        },
+        null,
+        2,
+      ) + "\n",
+    );
+  }
+  return outcome;
 }
 
-function nextSaturdayIST(): string {
-  const now = new Date(Date.now() + 5.5 * 3600_000); // shift to IST, read UTC fields
-  const add = (6 - now.getUTCDay() + 7) % 7 || 7;
-  const sat = new Date(now.getTime() + add * 86400_000);
-  return sat.toISOString().slice(0, 10);
+function nextSaturday(): string {
+  const d = new Date();
+  d.setDate(d.getDate() + ((6 - d.getDay() + 7) % 7 || 7));
+  return d.toISOString().slice(0, 10);
 }
 
-type Named = { id?: string; name?: string; [k: string]: unknown };
-const names = (arr: unknown, n = 5) =>
-  Array.isArray(arr) ? (arr as Named[]).slice(0, n).map((x) => x.name ?? x.displayName ?? x.eventName ?? x.id) : [];
+const count = (x: unknown) => (Array.isArray(x) ? x.length : 0);
+const names = (xs: unknown, key: string, n = 3) =>
+  Array.isArray(xs) ? xs.slice(0, n).map((x) => x?.[key]).filter(Boolean).join(", ") : "";
 
 async function main() {
-  await mkdir(OUT, { recursive: true });
 
-  // 1. Food addresses
-  const addr = await step("food", "get_addresses", {}, {
-    personal: true,
-    note: (r) => {
-      const d = dataOf(r) as { addresses?: Named[]; resolution?: Record<string, unknown> };
-      return {
-        addresses: (d.addresses ?? []).map((a) => `${a.id} (${a.addressTag ?? a.addressCategory ?? "untagged"})`),
-        defaultAddressId: d.resolution?.defaultAddressId,
-      };
-    },
-  });
-  const addrData = addr ? (dataOf(addr) as { addresses?: Named[]; resolution?: { defaultAddressId?: string } }) : {};
-  const addressId =
-    process.env.SMOKE_ADDRESS_ID ?? addrData.resolution?.defaultAddressId ?? addrData.addresses?.[0]?.id;
+  // 1. Addresses (Food and Instamart should share them).
+  const food = await step("Food get_addresses", "food", "get_addresses", {}, (p) =>
+    `${count(p.addresses)} addresses, default ${p.resolution?.defaultAddressId ? "set" : "not set"}; tags: ${names(p.addresses, "addressCategory") || "-"}`,
+  );
+  const fp = payload(food);
+  const addressId: string | undefined =
+    env.SMOKE_ADDRESS_ID ?? fp.resolution?.defaultAddressId ?? fp.addresses?.[0]?.id;
   if (!addressId) {
-    console.log("\nNo saved address on this Swiggy account. Add one in the Swiggy app, or set SMOKE_ADDRESS_ID.");
+    console.error("\nNo saved address on this Swiggy account. Add one in the Swiggy app, then rerun.");
+    return finish();
   }
+  const foodIds = new Set<string>((fp.addresses ?? []).map((a: { id: string }) => a.id));
 
-  // 2. Food restaurant search
-  if (addressId) {
-    await step("food", "search_restaurants", { query: process.env.SMOKE_FOOD_QUERY ?? "cake", addressId }, {
-      note: (r) => ({ firstRestaurants: names((dataOf(r) as { restaurants?: unknown }).restaurants) }),
-    });
-  }
-
-  // 3. Instamart: its own address list (IDs should match Food's), then balloons
-  const imAddr = await step("im", "get_addresses", {}, {
-    personal: true,
-    note: (r) => ({
-      sameIdsAsFood: JSON.stringify(((dataOf(r) as { addresses?: Named[] }).addresses ?? []).map((a) => a.id).sort()) ===
-        JSON.stringify((addrData.addresses ?? []).map((a) => a.id).sort()),
-    }),
+  const im = await step("Instamart get_addresses", "im", "get_addresses", {}, (p) => {
+    const same = (p.addresses ?? []).filter((a: { id: string }) => foodIds.has(a.id)).length;
+    return `${count(p.addresses)} addresses, ${same} share an id with Food`;
   });
-  const imIds = imAddr ? ((dataOf(imAddr) as { addresses?: Named[] }).addresses ?? []).map((a) => a.id) : [];
-  const imAddressId = addressId && imIds.includes(addressId) ? addressId : imIds[0];
-  if (imAddressId) {
-    await step("im", "search_products", { query: "balloons", addressId: imAddressId }, {
-      note: (r) => {
-        const d = dataOf(r) as { products?: Named[] };
-        return { firstProducts: names(d.products) };
-      },
-    });
-  }
+  void im;
 
-  // 4. Scenes: saved locations → events near the same address (also gives us lat/lng)
-  let lat = process.env.SMOKE_LAT ? Number(process.env.SMOKE_LAT) : undefined;
-  let lng = process.env.SMOKE_LNG ? Number(process.env.SMOKE_LNG) : undefined;
-  const locs = await step("scenes", "get_saved_locations", {}, {
-    personal: true,
-    note: (r) => ({ locationIds: ((dataOf(r) as { locations?: Named[] }).locations ?? []).map((l) => l.id) }),
+  // 2. Food: one restaurant search, plus a dish search for the cake.
+  await step(`Food search_restaurants "${FOOD_QUERY}"`, "food", "search_restaurants", { query: FOOD_QUERY, addressId }, (p) =>
+    `${count(p.restaurants)} restaurants (${names(p.restaurants, "name")}), ${count(p.dishes)} dishes`,
+  );
+  await step(`Food search_menu "eggless ${FOOD_QUERY}"`, "food", "search_menu", { query: `eggless ${FOOD_QUERY}`, addressId }, (p) =>
+    `${count(p.dishes ?? p.items)} dishes (${names(p.dishes ?? p.items, "name")})`,
+  );
+
+  // 3. Instamart: balloons.
+  await step(`Instamart search_products "${IM_QUERY}"`, "im", "search_products", { query: IM_QUERY, addressId }, (p) =>
+    `${count(p.products)} products (${names(p.products, "displayName")})`,
+  );
+
+  // 4. Scenes: saved locations, then one listing. Its response echoes the
+  //    resolved coordinates, which Dineout needs.
+  const locs = await step("Scenes get_saved_locations", "scenes", "get_saved_locations", {}, (p) => {
+    const same = (p.locations ?? []).filter((l: { id: string }) => foodIds.has(l.id)).length;
+    return `${count(p.locations)} locations, ${same} share an id with Food`;
   });
-  const locIds = locs ? ((dataOf(locs) as { locations?: Named[] }).locations ?? []).map((l) => l.id) : [];
-  const scenesArgs: Record<string, unknown> =
-    lat !== undefined && lng !== undefined
-      ? { latitude: lat, longitude: lng }
-      : { addressId: addressId && locIds.includes(addressId) ? addressId : locIds[0] };
-  if (scenesArgs.addressId || scenesArgs.latitude !== undefined) {
-    const ev = await step("scenes", "discover_events", scenesArgs, {
-      note: (r) => {
-        const d = dataOf(r) as { events?: Array<{ eventName: string; date: string; price: string }> };
-        return {
-          eventCount: d.events?.length ?? 0,
-          firstEvents: (d.events ?? []).slice(0, 5).map((e) => `${e.eventName} · ${e.date} · ${e.price}`),
-        };
-      },
-    });
-    // Swiggy docs: with addressId, the resolved coordinates are only in the content text.
-    const m = ev?.text.match(/Location context: latitude=(-?\d+(?:\.\d+)?), longitude=(-?\d+(?:\.\d+)?)/);
-    if (m && lat === undefined) {
-      lat = Number(m[1]);
-      lng = Number(m[2]);
-      console.log(`   coordinates from Scenes location context: ${lat}, ${lng}`);
-    }
-  }
+  const sceneIds = new Set<string>((payload(locs).locations ?? []).map((l: { id: string }) => l.id));
+  const scenesArgs = sceneIds.has(addressId) || !sceneIds.size ? { addressId } : { addressId: [...sceneIds][0] };
+  const scenes = await step("Scenes discover_events", "scenes", "discover_events", scenesArgs, (p) =>
+    `${count(p.events)} events (${names(p.events, "eventName")}); chips: ${names(p.collectionChips, "label", 5) || "-"}`,
+  );
 
-  // 5. Dineout search + slots for next Saturday (party of 8 is a book_table arg, 1-20)
-  if (lat !== undefined && lng !== undefined) {
-    const dn = await step("dineout", "search_restaurants_dineout",
-      { query: process.env.SMOKE_DINEOUT_QUERY ?? "casual dining", latitude: lat, longitude: lng, limit: 10 }, {
-        note: (r) => {
-          const d = dataOf(r) as { restaurants?: Array<Named & { costForTwo?: string; locality?: string }> };
-          return {
-            firstRestaurants: (d.restaurants ?? []).slice(0, 5).map((x) => `${x.name} · ${x.locality} · ${x.costForTwo}`),
-          };
-        },
-      });
-    const first = dn ? ((dataOf(dn) as { restaurants?: Named[] }).restaurants ?? [])[0] : undefined;
-    if (first?.id) {
-      const date = nextSaturdayIST();
-      await step("dineout", "get_available_slots", { restaurantId: first.id, date, latitude: lat, longitude: lng }, {
-        note: (r) => {
-          const d = dataOf(r) as {
-            slots?: Array<{ displayTime: string; dateStr?: string; availableInventory: number; isFree?: boolean }>;
-            guestCount?: number;
-          };
-          const slots = d.slots ?? [];
-          return {
-            restaurant: first.name,
-            date,
-            slotCount: slots.length,
-            eveningSlots: slots
-              .filter((s) => /\b(7|8|9):\d\d\s*pm/i.test(s.displayTime))
-              .slice(0, 8)
-              .map((s) => `${s.dateStr ?? ""} ${s.displayTime} inv=${s.availableInventory}${s.isFree ? " free" : ""}`.trim()),
-            guestCountInResponse: d.guestCount,
-          };
-        },
-      });
-    }
-  } else {
-    console.log("\nSkipped Dineout: no coordinates. Set SMOKE_LAT and SMOKE_LNG for your campus area.");
+  // 5. Dineout: needs latitude/longitude. From .env.local, else from Scenes' echo.
+  const sp = { ...payload(scenes), ...(scenes?.envelopeExtras ?? {}) };
+  const lat = env.SMOKE_LAT ? Number(env.SMOKE_LAT) : typeof sp.latitude === "number" ? sp.latitude : undefined;
+  const lng = env.SMOKE_LNG ? Number(env.SMOKE_LNG) : typeof sp.longitude === "number" ? sp.longitude : undefined;
+  if (lat === undefined || lng === undefined) {
+    const note = "skipped: no coordinates (Scenes didn't echo them). Set SMOKE_LAT and SMOKE_LNG in .env.local.";
+    console.log(`Dineout ... ${note}`);
+    rows.push({ step: "Dineout search_restaurants_dineout", note });
+    return finish();
   }
+  const coordSource = env.SMOKE_LAT ? ".env.local" : "Scenes location echo";
 
-  await writeFile(path.join(OUT, "_summary.json"), JSON.stringify({ ranAt: new Date().toISOString(), steps: summary }, null, 2) + "\n");
-  console.log(`\nSaved samples to docs/mcp-samples/ (${summary.filter((s) => s.ok).length}/${summary.length} calls ok).`);
+  const dineout = await step(
+    `Dineout search_restaurants_dineout "${DINEOUT_QUERY}" (for ${PARTY_SIZE})`,
+    "dineout",
+    "search_restaurants_dineout",
+    { query: DINEOUT_QUERY, latitude: lat, longitude: lng },
+    (p) => `${count(p.restaurants)} restaurants (${names(p.restaurants, "name")}); coords from ${coordSource}; no party-size filter exists`,
+  );
+  const dp = payload(dineout);
+  const first = dp.restaurants?.[0];
+  if (!first?.id) return finish();
+
+  const date = nextSaturday();
+  await step(`Dineout get_available_slots ${date}`, "dineout", "get_available_slots", {
+    restaurantId: first.id,
+    date,
+    latitude: typeof dp.latitude === "number" ? dp.latitude : lat,
+    longitude: typeof dp.longitude === "number" ? dp.longitude : lng,
+  }, (p) => {
+    const slots: Array<{ displayTime?: string; availableInventory?: number; isFree?: boolean }> = p.slots ?? [];
+    const evening = slots.filter((s) => /^(7|8|9)[:.]|^(19|20|21):/.test(s.displayTime ?? ""));
+    const free = slots.filter((s) => s.isFree).length;
+    return `${slots.length} slots at ${first.name} (${free} free); evening: ${evening.slice(0, 4).map((s) => `${s.displayTime} inv ${s.availableInventory}`).join(", ") || "none"}`;
+  });
+
+  return finish();
+}
+
+async function finish() {
+  await mkdir(OUT_DIR, { recursive: true });
+  const lines = [
+    "# Smoke test samples",
+    "",
+    `Generated by \`npm run mcp:smoke\` on ${new Date().toISOString()}. Read-only calls only.`,
+    "Addresses, phone numbers and your coordinates are redacted. Check before committing.",
+    "",
+    "| Step | Result | ms | Payload from |",
+    "| --- | --- | --- | --- |",
+    ...rows.map((r) => `| ${r.step} | ${r.note.replace(/\|/g, "/")} | ${r.outcome?.latencyMs ?? ""} | ${r.outcome?.source ?? ""} |`),
+    "",
+  ];
+  await writeFile(path.join(OUT_DIR, "README.md"), lines.join("\n"));
+  console.log("\nSamples -> docs/mcp-samples/ (summary in README.md)");
   await closeAll();
 }
 
-main().catch((e) => {
-  console.error(e instanceof Error ? e.message : e);
+main().catch(async (e) => {
+  console.error(`\n${e instanceof Error ? e.message : e}`);
+  await closeAll();
   process.exit(1);
 });

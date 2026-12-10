@@ -32,6 +32,7 @@ yarn-error.log*
 
 # env files (can opt-in for committing if needed)
 .env*
+!.env.example
 
 # vercel
 .vercel
@@ -40,6 +41,5 @@ yarn-error.log*
 *.tsbuildinfo
 next-env.d.ts
 
-# Swiggy OAuth tokens (server-side only, never commit)
+# Squad Planner: Swiggy OAuth tokens and local data (server-side only, never commit)
 /.data/
-!.env.example
