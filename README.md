@@ -33,8 +33,8 @@ cp .env.example .env.local
 
 ## Phase 1: brief and bundles
 
-1. Give the copilot Claude credentials: run `ant auth login`, or put
-   `ANTHROPIC_API_KEY=...` in `.env.local`.
+1. Put your Gemini key in `.env.local` as `GEMINI_API_KEY=...`
+   (from <https://aistudio.google.com/apikey>).
 2. Start the app and open <http://localhost:3000>:
 
    ```bash
@@ -47,16 +47,17 @@ cp .env.example .env.local
 
 How it works:
 
-- `lib/copilot.ts` runs a Claude tool-use loop. Its tools are the read-only Swiggy
+- `lib/copilot.ts` runs a Gemini function-calling loop (`gemini-3.8-flash` by default). Its tools are the read-only Swiggy
   search tools (Food, Instamart, Dineout, Scenes), proxied server-side; every
   call is logged to `mcp_calls`. Order, cart and booking tools are never exposed.
-- Claude finishes by calling `submit_bundles`. `lib/bundles.ts` validates the
+- Gemini finishes by calling `submit_bundles`. `lib/bundles.ts` validates the
   submission with zod, rejects any ID that no tool returned this session, enforces
   the bundle styles and the one-restaurant Food cart, and computes totals and
   per-head cost itself. Bundles over budget are rejected. On failure the copilot
   gets the errors and one more try.
 - Data lives in SQLite at `.data/squad.db` (gitignored). Delete the file to start fresh.
-- `COPILOT_EFFORT=low` in `.env.local` makes runs faster if they take longer than 25 seconds.
+- `COPILOT_THINKING=minimal` in `.env.local` makes runs faster if they take longer than 25 seconds;
+  `medium` or `high` gives better plans if they are poor.
 
 ```bash
 npm test
@@ -103,7 +104,7 @@ fields and phone numbers are redacted automatically.
 ```
 lib/mcp.ts            MCP client: OAuth 2.1 + PKCE, one session per server, side-effect guard
 lib/mcp-catalog.ts    Documented tool names, and the ones Squad Planner needs
-lib/copilot.ts        Claude tool-use loop over the Swiggy search tools
+lib/copilot.ts        Gemini function-calling loop over the Swiggy search tools
 lib/bundles.ts        Bundle schema, ID checks, totals and per-head maths (unit-tested)
 lib/db.ts             SQLite: plans, members, bundles, bundle_items, votes, ledger, mcp_calls
 app/page.tsx          Screen 1 · Brief
