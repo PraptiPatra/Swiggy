@@ -7,16 +7,14 @@
     "build": "next build",
     "start": "next start",
     "lint": "eslint",
+    "typecheck": "next typegen && tsc --noEmit",
     "mcp:login": "tsx --env-file-if-exists=.env.local scripts/login.ts",
     "mcp:dump-tools": "tsx --env-file-if-exists=.env.local scripts/dump-tools.ts",
     "mcp:smoke": "tsx --env-file-if-exists=.env.local scripts/smoke.ts",
-    "typecheck": "next typegen && tsc --noEmit",
     "test": "tsx --test lib/*.test.ts"
   },
   "dependencies": {
-    "@google/genai": "^3.9.0",
     "@modelcontextprotocol/sdk": "^1.32.2",
-    "better-sqlite3": "^13.2.0",
     "next": "16.5.1",
     "react": "19.3.1",
     "react-dom": "19.3.1",
@@ -24,7 +22,6 @@
   },
   "devDependencies": {
     "@tailwindcss/turbopack": "4.3.3",
-    "@types/better-sqlite3": "^9.6.0",
     "@types/node": "^20",
     "@types/react": "^19",
     "@types/react-dom": "^19",
