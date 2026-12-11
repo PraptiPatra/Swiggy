@@ -1,7 +1,7 @@
 import { after, type NextRequest } from "next/server";
 import { claimBundleRun, finishBundleRun, getPlan } from "@/lib/db";
 import { CopilotError, generateBundles } from "@/lib/copilot";
-import Anthropic from "@anthropic-ai/sdk";
+import { ApiError } from "@google/genai";
 import { NotLoggedInError } from "@/lib/mcp";
 
 /**
@@ -22,12 +22,12 @@ export async function POST(_req: NextRequest, ctx: RouteContext<"/api/plans/[id]
       const error =
         e instanceof CopilotError || e instanceof NotLoggedInError
           ? e.message
-          : e instanceof Anthropic.AuthenticationError
-            ? "No Claude credentials. Set ANTHROPIC_API_KEY in .env.local (or run `ant auth login`), then restart the app."
-            : e instanceof Anthropic.RateLimitError
-              ? "Claude is rate-limiting this key. Wait a minute and try again."
-              : e instanceof Anthropic.APIError
-                ? `Claude API error ${e.status ?? ""}: ${e.message}`
+          : e instanceof ApiError && (e.status === 400 || e.status === 401 || e.status === 403) && /api key/i.test(e.message)
+            ? "Gemini rejected the API key. Check GEMINI_API_KEY in .env.local, then restart the app."
+            : e instanceof ApiError && e.status === 429
+              ? "Gemini is rate-limiting this key (free tier limits). Wait a minute and try again."
+              : e instanceof ApiError
+                ? `Gemini API error ${e.status}: ${e.message}`
                 : `Something went wrong: ${e instanceof Error ? e.message : String(e)}`;
       console.error("[copilot]", id, e);
       finishBundleRun(id, { ok: false, error, ms: Date.now() - started });

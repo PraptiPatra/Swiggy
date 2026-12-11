@@ -1,12 +1,20 @@
 /**
- * The copilot: a Claude tool-use loop whose tools are the read-only Swiggy MCP
+ * The copilot: a Gemini function-calling loop whose tools are the read-only Swiggy MCP
  * tools Squad Planner needs, proxied server-side and logged to mcp_calls.
  *
- * Claude picks restaurants and items. Code checks every ID against what the
+ * Gemini picks restaurants and items. Code checks every ID against what the
  * tools actually returned, and computes totals and per-head costs itself.
  * Nothing here can order, book or change a cart: lib/mcp.ts refuses those tools.
  */
-import Anthropic from "@anthropic-ai/sdk";
+import {
+  FunctionCallingConfigMode,
+  GoogleGenAI,
+  ThinkingLevel,
+  type Content,
+  type FunctionCall,
+  type FunctionDeclaration,
+  type Part,
+} from "@google/genai";
 import { callTool, listAllTools, type ServerName, type ToolCallResult } from "./mcp";
 import { getPlan, getMembersPublic, logMcpCall, replaceBundles, type Plan } from "./db";
 import {
@@ -18,8 +26,14 @@ import {
   type PlanFacts,
 } from "./bundles";
 
-const MODEL = process.env.COPILOT_MODEL ?? "claude-opus-5-5";
-const EFFORT = (process.env.COPILOT_EFFORT ?? "medium") as "low" | "medium" | "high";
+const MODEL = process.env.GEMINI_MODEL ?? "gemini-3.8-flash";
+const THINKING: Record<string, ThinkingLevel> = {
+  minimal: ThinkingLevel.MINIMAL,
+  low: ThinkingLevel.LOW,
+  medium: ThinkingLevel.MEDIUM,
+  high: ThinkingLevel.HIGH,
+};
+const THINKING_LEVEL = THINKING[(process.env.COPILOT_THINKING ?? "low").toLowerCase()] ?? ThinkingLevel.LOW;
 const MAX_TURNS = 14;
 /** Enough of a search or menu response for the model; the full result still feeds ID checks. */
 const MAX_RESULT_CHARS = 30_000;
@@ -34,13 +48,13 @@ const PLANNING_TOOLS: Record<ServerName, string[]> = {
 
 const SEP = "__";
 
-type ToolIndex = { tools: Anthropic.Beta.BetaTool[]; unavailable: ServerName[] };
+type ToolIndex = { tools: FunctionDeclaration[]; unavailable: ServerName[] };
 
 // tools/list rarely changes; fetch it once per server process.
 const g = globalThis as unknown as { __copilotTools?: Promise<ToolIndex> };
 
 async function loadTools(): Promise<ToolIndex> {
-  const tools: Anthropic.Beta.BetaTool[] = [];
+  const tools: FunctionDeclaration[] = [];
   const unavailable: ServerName[] = [];
   await Promise.all(
     (Object.keys(PLANNING_TOOLS) as ServerName[]).map(async (server) => {
@@ -53,7 +67,7 @@ async function loadTools(): Promise<ToolIndex> {
           tools.push({
             name: `${server}${SEP}${t.name}`,
             description: `[Swiggy ${server}] ${t.description ?? ""}`.slice(0, 1024),
-            input_schema: schema as Anthropic.Beta.BetaTool.InputSchema,
+            parametersJsonSchema: schema,
           });
         }
       } catch {
@@ -61,8 +75,8 @@ async function loadTools(): Promise<ToolIndex> {
       }
     }),
   );
-  // Deterministic order keeps the prompt cache warm between runs.
-  tools.sort((a, b) => a.name.localeCompare(b.name));
+  // Deterministic order, so every run sends the same tool list.
+  tools.sort((a, b) => a.name!.localeCompare(b.name!));
   return { tools, unavailable };
 }
 
@@ -74,13 +88,12 @@ function planningTools(): Promise<ToolIndex> {
   return g.__copilotTools;
 }
 
-const SUBMIT_TOOL: Anthropic.Beta.BetaTool = {
+const SUBMIT_TOOL: FunctionDeclaration = {
   name: "submit_bundles",
   description:
     "Submit the final 3 plan bundles. Call this exactly once, after your searches. " +
     "The server checks every ID against tool results and computes totals itself; if it returns errors, fix them and call it again.",
-  strict: true,
-  input_schema: SUBMIT_BUNDLES_INPUT_SCHEMA as unknown as Anthropic.Beta.BetaTool.InputSchema,
+  parametersJsonSchema: SUBMIT_BUNDLES_INPUT_SCHEMA,
 };
 
 const SYSTEM = `You are the planning copilot inside Squad Planner, an app that turns a student group's celebration into one plan on Swiggy.
@@ -175,72 +188,68 @@ export async function generateBundles(planId: string): Promise<void> {
   if (!addresses.ok) throw new CopilotError(`Couldn't read your Swiggy addresses: ${addresses.error}`);
   if (tools.length === 0) throw new CopilotError("No Swiggy tools are reachable. Check the connection on the home page.");
 
-  const client = new Anthropic();
-  const messages: Anthropic.Beta.BetaMessageParam[] = [
-    { role: "user", content: briefMessage(plan, addresses.data, honoree, unavailable) },
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey) throw new CopilotError("No Gemini key. Set GEMINI_API_KEY in .env.local, then restart the app.");
+  const ai = new GoogleGenAI({ apiKey });
+  const contents: Content[] = [
+    { role: "user", parts: [{ text: briefMessage(plan, addresses.data, honoree, unavailable) }] },
   ];
   let submitAttempts = 0;
-  let nudged = false;
 
   for (let turn = 0; turn < MAX_TURNS; turn++) {
-    const response = await client.beta.messages.create({
+    const response = await ai.models.generateContent({
       model: MODEL,
-      max_tokens: 16000,
-      betas: ["server-side-fallback-2026-07-01"],
-      fallbacks: "default",
-      cache_control: { type: "ephemeral" },
-      output_config: { effort: EFFORT },
-      system: SYSTEM,
-      tools: [...tools, SUBMIT_TOOL],
-      messages,
+      contents,
+      config: {
+        systemInstruction: SYSTEM,
+        tools: [{ functionDeclarations: [...tools, SUBMIT_TOOL] }],
+        // ANY: every turn is a function call, so the loop always ends in submit_bundles.
+        toolConfig: { functionCallingConfig: { mode: FunctionCallingConfigMode.ANY } },
+        thinkingConfig: { thinkingLevel: THINKING_LEVEL },
+      },
     });
 
-    if (response.stop_reason === "refusal") {
-      throw new CopilotError("The copilot declined this brief. Try rewording it.");
+    if (response.promptFeedback?.blockReason) {
+      throw new CopilotError(`Gemini blocked this brief (${response.promptFeedback.blockReason}). Try rewording it.`);
     }
-    messages.push({ role: "assistant", content: response.content });
-
-    const uses = response.content.filter((b): b is Anthropic.Beta.BetaToolUseBlock => b.type === "tool_use");
-    if (uses.length === 0) {
-      if (nudged) throw new CopilotError("The copilot stopped without submitting bundles.");
-      nudged = true;
-      messages.push({ role: "user", content: "Call submit_bundles now with your 3 bundles." });
-      continue;
+    const modelContent = response.candidates?.[0]?.content;
+    const calls: FunctionCall[] = response.functionCalls ?? [];
+    if (!modelContent || calls.length === 0) {
+      const reason = response.candidates?.[0]?.finishReason ?? "no response";
+      throw new CopilotError(`The copilot stopped without submitting bundles (${reason}). Try again.`);
     }
+    // Send the model's turn back unchanged: it carries the thought signatures Gemini needs.
+    contents.push(modelContent);
 
-    const results = await Promise.all(
-      uses.map(async (u): Promise<Anthropic.Beta.BetaToolResultBlockParam> => {
-        if (u.name === SUBMIT_TOOL.name) {
+    let submitError: string | null = null;
+    let saved = false;
+    const parts = await Promise.all(
+      calls.map(async (c): Promise<Part> => {
+        const name = c.name ?? "";
+        const reply = (response: Record<string, unknown>): Part => ({ functionResponse: { id: c.id, name, response } });
+        if (name === SUBMIT_TOOL.name) {
           submitAttempts++;
-          const v = validateSubmission(u.input, facts, seenIds);
+          const v = validateSubmission(c.args, facts, seenIds);
           if (v.ok) {
             replaceBundles(planId, v.bundles);
-            return { type: "tool_result", tool_use_id: u.id, content: "Saved." };
+            saved = true;
+            return reply({ output: "Saved." });
           }
-          return {
-            type: "tool_result",
-            tool_use_id: u.id,
-            is_error: true,
-            content: `Rejected. Fix these and call submit_bundles again:\n- ${v.errors.join("\n- ")}`,
-          };
+          submitError = `Rejected. Fix these and call submit_bundles again:\n- ${v.errors.join("\n- ")}`;
+          return reply({ error: submitError });
         }
-        const [server, tool] = u.name.split(SEP) as [ServerName, string];
-        if (!PLANNING_TOOLS[server]?.includes(tool)) {
-          return { type: "tool_result", tool_use_id: u.id, is_error: true, content: `Unknown tool ${u.name}.` };
-        }
-        const r = await call(server, tool, (u.input ?? {}) as Record<string, unknown>);
-        return r.ok
-          ? { type: "tool_result", tool_use_id: u.id, content: toolResultText(r) }
-          : { type: "tool_result", tool_use_id: u.id, is_error: true, content: r.error ?? "Tool call failed." };
+        const [server, tool] = name.split(SEP) as [ServerName, string];
+        if (!PLANNING_TOOLS[server]?.includes(tool)) return reply({ error: `Unknown tool ${name}.` });
+        const r = await call(server, tool, c.args ?? {});
+        return r.ok ? reply({ output: toolResultText(r) }) : reply({ error: r.error ?? "Tool call failed." });
       }),
     );
 
-    const submit = results.find((r, i) => uses[i].name === SUBMIT_TOOL.name);
-    if (submit && !submit.is_error) return;
-    if (submit?.is_error && submitAttempts >= 2) {
-      throw new CopilotError(`The copilot's bundles failed validation twice. Last errors:\n${String(submit.content)}`);
+    if (saved) return;
+    if (submitError && submitAttempts >= 2) {
+      throw new CopilotError(`The copilot's bundles failed validation twice. Last errors:\n${submitError}`);
     }
-    messages.push({ role: "user", content: results });
+    contents.push({ role: "user", parts });
   }
   throw new CopilotError("The copilot took too many steps without finishing. Try again.");
 }
